@@ -19,16 +19,18 @@
 // xrtIniStringSet(). XDP never reads vitisai_config.json directly; it only
 // ever sees the resulting string via xrt_core::config::get_profiling_runtime_config().
 //
-// control_instrumentation and event_trace are consumed by this parser.
-// Neither section's mere presence enables its corresponding plugin: the
-// coarse on/off switch remains Debug.aie_dtrace / Debug.aie_trace. Once that
-// switch is on, this parser's sections carry the granular detail - see
-// aie_trace_enabled() in xrt_coreutil (core/common/xdp/profile.cpp) for the
-// load-time gate.
+// control_instrumentation, event_trace and aie_halt are consumed by this
+// parser. Neither control_instrumentation's nor event_trace's mere presence
+// enables its corresponding plugin: the coarse on/off switch remains
+// Debug.aie_dtrace / Debug.aie_trace, checked at plugin load time in
+// xrt_coreutil (core/common/xdp/profile.cpp). Once that switch is on, these
+// sections carry the granular detail. aie_halt is the exception: it also
+// carries the halt plugin's on/off switch (see aie_halt_config_t).
 //
 // Example blob:
 //   {"control_instrumentation":{"aie_tile":"func_stalls","mem_tile":"input_ports;memory_conflicts","interface_tile":"ddr_bandwidth",
-//    "memory_tile_input_ports":"{1,1:2},{5,1:1}","memory_tile_conflict_points":"{1,1:all},{5,1:all}"},"event_trace":{"tile_based_aie_tile_metrics":"all:functions"}}
+//    "memory_tile_input_ports":"{1,1:2},{5,1:1}","memory_tile_conflict_points":"{1,1:all},{5,1:all}"},"event_trace":{"tile_based_aie_tile_metrics":"all:functions"},
+//    "aie_halt":{"enable":true}}
 //
 // control_instrumentation may instead carry "profile_runs", which collects the
 // metric sets that used to require one design run each into a single run: entry
@@ -144,6 +146,33 @@ namespace xdp::profiling_runtime_config {
     bool enable_system_timeline = true;
   };
 
+  // Mirrors the Debug.aie_halt and AIE_halt_settings.* xrt.ini keys. Unlike
+  // the sections above, aie_halt also carries the plugin's on/off switch:
+  // when present in the JSON blob it is authoritative for both whether AIE
+  // halt runs and how it is configured, so it can turn halt off as well as
+  // on. Any key omitted here falls back to the same hardcoded default the
+  // corresponding xrt.ini reader would use, not to the xrt.ini value itself.
+  //
+  // The on/off decision is made when the plugin is loaded, before xdp_core
+  // is, so xrt_coreutil parses "enable" itself (aie_halt_enabled() in
+  // core/common/xdp/profile.cpp). Any change to how "enable" is interpreted
+  // must be made in both places.
+  //
+  // Valid keys inside "aie_halt" (anything else is ignored with a warning)
+  // and their defaults if omitted:
+  //   enable          (bool,   default false)  mirrors Debug.aie_halt
+  //   control_code    (string, default "")     mirrors AIE_halt_settings.control_code
+  //
+  // Example:
+  //   "aie_halt": {
+  //     "enable": true,
+  //     "control_code": "aieHalt4x4.elf"
+  //   }
+  struct aie_halt_config_t {
+    bool enable = false;
+    std::string control_code;
+  };
+
   // True when the xrt.ini value is non-empty and parsed successfully.
   XDP_CORE_EXPORT bool is_set();
 
@@ -173,8 +202,7 @@ namespace xdp::profiling_runtime_config {
 
   // True when is_set() and the blob contained an "event_trace" object (even
   // if empty). Note this only reflects presence in the blob - it is NOT an
-  // AIE trace enablement signal by itself; see aie_trace_enabled() in
-  // core/common/xdp/profile.cpp for that.
+  // AIE trace enablement signal by itself; Debug.aie_trace is.
   XDP_CORE_EXPORT bool has_event_trace();
 
   // Returns the cached event_trace view. Safe to call even when
@@ -218,6 +246,21 @@ namespace xdp::profiling_runtime_config {
   XDP_CORE_EXPORT unsigned int resolvePollTimersIntervalUs();
   XDP_CORE_EXPORT unsigned int resolveMaxTimerSamples();
   XDP_CORE_EXPORT bool resolveEnableSystemTimeline();
+
+  // True when is_set() and the blob contained an "aie_halt" object (even if
+  // empty). Unlike has_event_trace(), presence makes the blob authoritative
+  // for the halt on/off switch too: an aie_halt section without
+  // "enable": true turns halt off even if Debug.aie_halt=true.
+  XDP_CORE_EXPORT bool has_aie_halt();
+
+  // Returns the cached aie_halt view. Safe to call even when has_aie_halt()
+  // is false (every field is already at its default value).
+  XDP_CORE_EXPORT const aie_halt_config_t& aie_halt();
+
+  // Per-setting resolvers for AIE halt, with the same "check the JSON blob,
+  // else check xrt.ini" rule as the event_trace resolvers above, keyed on
+  // has_aie_halt().
+  XDP_CORE_EXPORT std::string resolveAieHaltControlCode();
 
 } // namespace xdp::profiling_runtime_config
 

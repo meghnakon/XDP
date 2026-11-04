@@ -32,6 +32,8 @@ namespace xdp::profiling_runtime_config {
       bool has_et = false;
       event_trace_config_t et{};
       bool et_periodic_offload_explicit = false;
+      bool has_halt = false;
+      aie_halt_config_t halt{};
     };
 
     // These helpers are only called from inside get_parsed()'s cached static
@@ -65,12 +67,13 @@ namespace xdp::profiling_runtime_config {
     // when the key was actually present in the JSON with a non-empty value,
     // not merely because the field's default happens to be non-empty).
     void
-    assign_and_log_string(const pt::ptree& tree, const std::string& key, std::string& field)
+    assign_and_log_string(const pt::ptree& tree, const std::string& key, std::string& field,
+                          const std::string& section = "event_trace")
     {
       if (const auto value = tree.get_optional<std::string>(key)) {
         field = *value;
         if (!field.empty())
-          info("profiling_runtime_config.event_trace." + key + "='" + field + "'");
+          info("profiling_runtime_config." + section + "." + key + "='" + field + "'");
       }
     }
 
@@ -328,6 +331,29 @@ namespace xdp::profiling_runtime_config {
       return et;
     }
 
+    // Parse the aie_halt subtree: copy known keys (typed per
+    // aie_halt_config_t) into the returned struct - anything omitted keeps
+    // the struct's own hardcoded default - and warn about any unknown keys.
+    aie_halt_config_t
+    parse_aie_halt(const pt::ptree& halt_tree)
+    {
+      static const std::set<std::string> known_keys{
+        "enable", "control_code"
+      };
+
+      aie_halt_config_t halt;
+
+      assign_if_present(halt_tree, "enable", halt.enable);
+      assign_and_log_string(halt_tree, "control_code", halt.control_code, "aie_halt");
+
+      for (const auto& kv : halt_tree) {
+        if (known_keys.find(kv.first) == known_keys.end())
+          warn_unknown_key("profiling_runtime_config.aie_halt", kv.first, known_keys);
+      }
+
+      return halt;
+    }
+
     // Parse the root JSON blob exactly once.
     const parsed_blob_t&
     get_parsed()
@@ -364,6 +390,14 @@ namespace xdp::profiling_runtime_config {
             info("profiling_runtime_config.event_trace is present; "
                  "AIE trace will be configured from this JSON blob.");
           }
+
+          if (const auto halt_opt = root.get_child_optional("aie_halt")) {
+            out.halt = parse_aie_halt(*halt_opt);
+            out.has_halt = true;
+            info(std::string("profiling_runtime_config.aie_halt is present; AIE halt is ")
+                 + (out.halt.enable ? "enabled" : "disabled")
+                 + " and will be configured from this JSON blob.");
+          }
         }
         catch (const std::exception& ex) {
           warn(std::string("Failed to parse Debug.profiling_runtime_config "
@@ -379,12 +413,21 @@ namespace xdp::profiling_runtime_config {
     }
 
     // The single "check the JSON blob, else check xrt.ini" decision every
-    // event_trace setting routes through.
+    // blob-backed setting routes through. blobHasSection is whether the
+    // setting's section (event_trace, aie_halt, ...) was present in the blob.
+    template <typename T>
+    T
+    resolve(bool blobHasSection, const T& blobValue, T (*iniGetter)())
+    {
+      return blobHasSection ? blobValue : iniGetter();
+    }
+
+    // Shorthand for event_trace settings.
     template <typename T>
     T
     resolve(const T& blobValue, T (*iniGetter)())
     {
-      return has_event_trace() ? blobValue : iniGetter();
+      return resolve(has_event_trace(), blobValue, iniGetter);
     }
 
   } // anonymous namespace
@@ -635,6 +678,24 @@ namespace xdp::profiling_runtime_config {
   resolveEnableSystemTimeline()
   {
     return resolve(event_trace().enable_system_timeline, xrt_core::config::get_aie_trace_settings_enable_system_timeline);
+  }
+
+  bool
+  has_aie_halt()
+  {
+    return get_parsed().has_halt;
+  }
+
+  const aie_halt_config_t&
+  aie_halt()
+  {
+    return get_parsed().halt;
+  }
+
+  std::string
+  resolveAieHaltControlCode()
+  {
+    return resolve(has_aie_halt(), aie_halt().control_code, xrt_core::config::get_aie_halt_settings_control_code);
   }
 
 } // namespace xdp::profiling_runtime_config

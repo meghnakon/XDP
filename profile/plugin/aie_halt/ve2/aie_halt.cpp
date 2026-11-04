@@ -33,6 +33,7 @@
 
 #include "xdp/profile/database/static_info/aie_util.h"
 #include "xdp/profile/plugin/aie_halt/ve2/aie_halt.h"
+#include "xdp/profile/plugin/vp_base/profiling_runtime_config.h"
 #include "xdp/profile/plugin/vp_base/utility.h"
 
 namespace xdp {
@@ -193,7 +194,7 @@ namespace xdp {
 
   void AIEHaltVE2Impl::loadHaltElf(xrt::hw_context hwContext)
   {
-    std::string inputCtrlCode = xrt_core::config::get_aie_halt_settings_control_code();
+    std::string inputCtrlCode = profiling_runtime_config::resolveAieHaltControlCode();
     if (inputCtrlCode.empty()) {
       xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
                 "No input control code file for AIE Halt provided. Defaulting to \"aieHalt4x4.elf\".");
