@@ -17,6 +17,7 @@
 #define XDP_PLUGIN_SOURCE
 
 #include <sstream>
+#include <string>
 
 #include <boost/property_tree/ptree.hpp>
 
@@ -32,6 +33,7 @@
 #include "core/include/xrt/xrt_kernel.h"
 
 #include "xdp/profile/database/static_info/aie_util.h"
+#include "xdp/profile/device/utility.h"
 #include "xdp/profile/plugin/aie_halt/ve2/aie_halt.h"
 #include "xdp/profile/plugin/vp_base/profiling_runtime_config.h"
 #include "xdp/profile/plugin/vp_base/utility.h"
@@ -44,54 +46,98 @@ namespace xdp {
     tranxHandler = std::make_unique<xdp::aie::VE2Transaction>();
   }
 
-  void AIEHaltVE2Impl::updateDevice(void* hwCtxImpl)
+  void AIEHaltVE2Impl::updateDevice(void* /*hwCtxImpl*/)
   {
-    xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
-              "In AIEHaltVE2Impl::updateDevice");
-
-    xrt::hw_context hwContext =
-      xrt_core::hw_context_int::create_hw_context_from_implementation(hwCtxImpl);
-
-    // Primary path: generate the halt control code on the fly using aie-codegen.
-    if (generateHaltControlCode(hwCtxImpl, hwContext))
-      return;
-
-    // Fallback path: load a prebuilt control code ELF from disk.
-    xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
-              "Could not generate AIE Halt control code. Falling back to prebuilt control code ELF.");
-    loadHaltElf(hwContext);
   }
 
-  bool AIEHaltVE2Impl::generateHaltControlCode(void* hwCtxImpl, xrt::hw_context hwContext)
+  bool AIEHaltVE2Impl::runHalt(void* hwCtxImpl, const std::string& /*userKernelName*/,
+                               uint32_t haltCount)
+  {
+    xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
+              "In AIEHaltVE2Impl::runHalt");
+
+    if (generateHaltControlCode(hwCtxImpl, haltCount))
+      return true;
+
+    xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
+              "Could not generate AIE Halt control code. Falling back to prebuilt control code ELF.");
+    return loadHaltElf();
+  }
+
+  bool AIEHaltVE2Impl::generateHaltControlCode(void* hwCtxImpl, uint32_t haltCount)
   {
     using severity_level = xrt_core::message::severity_level;
 
-    // Get the xclbin via the hw context uuid (device->get_xclbin_uuid() reads
-    // the sysfs xclbinid file, which is absent on the XDNA path). AIE info is
-    // in AIE_TRACE_METADATA, falling back to AIE_METADATA.
+    // Detect flow first:
+    // - full-ELF carries AIE_METADATA in the ELF custom section
+    // - the xclbin path uses AIE_TRACE_METADATA / AIE_METADATA axlf sections
+    // Using get_xclbin() on full-ELF segfaults in get_axlf_section.
+    bool isFullELFFlow = false;
+    size_t partitionSize = 0;
+    try {
+      isFullELFFlow = xrt_core::hw_context_int::get_elf_flow(mHwContext);
+      if (isFullELFFlow)
+        partitionSize = xrt_core::hw_context_int::get_partition_size(mHwContext);
+    } catch (const std::exception& e) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+                std::string("Failed to query ELF flow for AIE halt, assuming xclbin flow: ") + e.what());
+    }
+
     xdp::aie::driver_config meta_config;
     try {
-      auto device = xrt_core::hw_context_int::get_core_device(hwContext);
-      xrt::xclbin xrtXclbin = device->get_xclbin(hwContext.get_xclbin_uuid());
-
-      auto data = xrt_core::xclbin_int::get_axlf_section(xrtXclbin, AIE_TRACE_METADATA);
-      if (!data.first || !data.second)
-        data = xrt_core::xclbin_int::get_axlf_section(xrtXclbin, AIE_METADATA);
-
-      if (!data.first || !data.second) {
-        xrt_core::message::send(severity_level::warning, "XRT", "Empty AIE Metadata in xclbin");
-        return false;
-      }
-
       boost::property_tree::ptree aieMetadata;
-      auto metadataReader = xdp::aie::readAIEMetadata(data.first, data.second, aieMetadata);
-      if (!metadataReader) {
-        xrt_core::message::send(severity_level::warning, "XRT", "Failed to parse AIE Metadata from xclbin.");
-        return false;
+      std::unique_ptr<aie::BaseFiletypeImpl> metadataReader;
+
+      if (isFullELFFlow) {
+        // full elf flow: AIE info in elf custom section AIE_METADATA
+        auto elfMap = xrt_core::hw_context_int::get_elf_map(mHwContext);
+        auto elf = util::getAieMetadataElf(elfMap);
+        if (!elf) {
+          xrt_core::message::send(severity_level::warning, "XRT",
+                    "AIE Halt full-ELF: no design ELF with AIE metadata in hw_context.");
+          return false;
+        }
+        auto aie_meta = elf->get_custom_section("AIE_METADATA");
+        if (!aie_meta.data() || !aie_meta.size()) {
+          xrt_core::message::send(severity_level::warning, "XRT",
+                    "Empty AIE_METADATA custom section in ELF.");
+          return false;
+        }
+        metadataReader = xdp::aie::readAIEMetadata(aie_meta.data(), aie_meta.size(), aieMetadata);
+        if (!metadataReader) {
+          xrt_core::message::send(severity_level::warning, "XRT",
+                    "Failed to parse AIE_METADATA from ELF custom section.");
+          return false;
+        }
+        xrt_core::message::send(severity_level::debug, "XRT",
+                  "AIE Halt: AIE metadata read from ELF custom section.");
+      } else {
+        // xclbin flow: AIE info in AIE_TRACE_METADATA, falling back to AIE_METADATA.
+        // get_xclbin_uuid() reads the sysfs xclbinid file, which is absent on the XDNA path,
+        // so use the uuid from the hw context.
+        auto device = xrt_core::hw_context_int::get_core_device(mHwContext);
+        xrt::xclbin xrtXclbin = device->get_xclbin(mHwContext.get_xclbin_uuid());
+
+        auto data = xrt_core::xclbin_int::get_axlf_section(xrtXclbin, AIE_TRACE_METADATA);
+        if (!data.first || !data.second)
+          data = xrt_core::xclbin_int::get_axlf_section(xrtXclbin, AIE_METADATA);
+
+        if (!data.first || !data.second) {
+          xrt_core::message::send(severity_level::warning, "XRT", "Empty AIE Metadata in xclbin");
+          return false;
+        }
+
+        metadataReader = xdp::aie::readAIEMetadata(data.first, data.second, aieMetadata);
+        if (!metadataReader) {
+          xrt_core::message::send(severity_level::warning, "XRT",
+                    "Failed to parse AIE Metadata from xclbin.");
+          return false;
+        }
       }
+
       meta_config = metadataReader->getDriverConfig();
     } catch (const std::exception& e) {
-      std::string msg("AIE Metadata could not be read/processed from xclbin: ");
+      std::string msg("AIE Metadata could not be read/processed for AIE Halt: ");
       msg += e.what();
       xrt_core::message::send(severity_level::warning, "XRT", msg);
       return false;
@@ -101,20 +147,9 @@ namespace xdp {
     // from the hw_context's, so use the actual partition width instead of
     // metadata num_columns (halted tiles are partition-relative). The xclbin
     // flow does not enforce this and keeps num_columns.
-    bool isFullELFFlow = false;
-    size_t partitionSize = 0;
     uint8_t numColumns = meta_config.num_columns;
-    try {
-      isFullELFFlow = xrt_core::hw_context_int::get_elf_flow(hwContext);
-      if (isFullELFFlow) {
-        partitionSize = xrt_core::hw_context_int::get_partition_size(hwContext);
-        if (partitionSize > 0)
-          numColumns = static_cast<uint8_t>(partitionSize);
-      }
-    } catch (const std::exception& e) {
-      xrt_core::message::send(severity_level::warning, "XRT",
-                std::string("Failed to query ELF flow for AIE halt, assuming xclbin flow: ") + e.what());
-    }
+    if (isFullELFFlow && partitionSize > 0)
+      numColumns = static_cast<uint8_t>(partitionSize);
 
     XAie_Config cfg {
       meta_config.hw_gen,
@@ -154,36 +189,68 @@ namespace xdp {
     }
 
     std::stringstream msg;
-    msg << "Set AIE Core breakpoint at Lock Acquire Req Instr, Start col "
-        << startCol << ", Num col " << numCols;
+    msg << "Set AIE Core breakpoints at Lock Acquire Req and Lock Stall falling edge, Start col "
+        << startCol << ", Num col " << numCols
+        << ", halt count " << haltCount;
     xrt_core::message::send(severity_level::info, "XRT", msg.str());
 
     // Submit through the path matching the hw_context: add_config for full ELF,
     // xrt::module for xclbin.
     tranxHandler->setElfFlow(isFullELFFlow);
 
+    // A new ELF on every halt, so the registered kernel name cannot collide.
+    const std::string tranxName = "AieHalt_" + std::to_string(haltCount);
+
     // Record driver calls into the control code ASM.
-    if (!tranxHandler->initializeTransaction(&aieDevInst, "AieHalt")) {
+    if (!tranxHandler->initializeTransaction(&aieDevInst, tranxName)) {
       xrt_core::message::send(severity_level::warning, "XRT", "AIE Halt transaction initialization failed.");
       return false;
     }
 
-    // Halt each AIE core on the Lock Acquire Request instruction (event 0x2C).
+    // Event 0: lock-acquire request (44). Event 1: falling edge of lock stall (26).
+    // A core that has not yet acquired halts on the request. A core already
+    // stalled in main halts when that stall ends. No core reset.
     constexpr uint32_t AIE_EVENT_INSTR_LOCK_ACQ_REQ = 0x2C;
-    uint32_t dbg_ctrl_1_reg =
-      AIE_EVENT_INSTR_LOCK_ACQ_REQ << XAIE2PSGBL_CORE_MODULE_DEBUG_CONTROL1_DEBUG_HALT_CORE_EVENT0_LSB;
+    constexpr uint32_t AIE_EVENT_LOCK_STALL = 26;
+    constexpr uint32_t AIE_EVENT_EDGE_DETECTION_0 = 13;
+    const uint32_t edgeCtrl =
+        (AIE_EVENT_LOCK_STALL
+         << XAIE2PSGBL_CORE_MODULE_EDGE_DETECTION_EVENT_CONTROL_EDGE_DETECTION_EVENT_0_LSB)
+      | (1u << XAIE2PSGBL_CORE_MODULE_EDGE_DETECTION_EVENT_CONTROL_EDGE_DETECTION_0_TRIGGER_FALLING_LSB);
+    const uint32_t dbgCtrl =
+        (AIE_EVENT_INSTR_LOCK_ACQ_REQ << XAIE2PSGBL_CORE_MODULE_DEBUG_CONTROL1_DEBUG_HALT_CORE_EVENT0_LSB)
+      | (AIE_EVENT_EDGE_DETECTION_0 << XAIE2PSGBL_CORE_MODULE_DEBUG_CONTROL1_DEBUG_HALT_CORE_EVENT1_LSB);
 
     for (uint8_t c = static_cast<uint8_t>(startCol); c < static_cast<uint8_t>(startCol + numCols); c++) {
       for (uint8_t r = meta_config.aie_tile_row_start; r < meta_config.num_rows; r++) {
         auto tileOffset = XAie_GetTileAddr(&aieDevInst, r, c);
-        XAie_Write32(&aieDevInst, tileOffset + XAIE2PSGBL_CORE_MODULE_DEBUG_CONTROL1, dbg_ctrl_1_reg);
+        XAie_Write32(&aieDevInst, tileOffset + XAIE2PSGBL_CORE_MODULE_EDGE_DETECTION_EVENT_CONTROL, edgeCtrl);
+        XAie_Write32(&aieDevInst, tileOffset + XAIE2PSGBL_CORE_MODULE_DEBUG_CONTROL1, dbgCtrl);
+        // Counter 1 keeps this context's halt count.
+        XAie_Write32(&aieDevInst, tileOffset + XAIE2PSGBL_CORE_MODULE_PERFORMANCE_COUNTER1, haltCount);
       }
     }
 
-    // Assemble the recorded ASM into an ELF and run it on XDP_KERNEL.
-    if (!tranxHandler->submitTransaction(&aieDevInst, hwContext)) {
+    // Assemble the recorded ASM into an ELF and run it.
+    if (!tranxHandler->completeASM(&aieDevInst) || !tranxHandler->generateELF()) {
       xrt_core::message::send(severity_level::warning, "XRT",
-                "Failed to generate/submit AIE Halt control code.");
+                "Failed to generate AIE Halt control code.");
+      return false;
+    }
+    xrt::kernel haltKernel;
+    if (!tranxHandler->prepareKernel(mHwContext, haltKernel)) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+                "Failed to prepare AIE Halt kernel.");
+      return false;
+    }
+
+    try {
+      xrt::run rn{haltKernel};
+      rn.start();
+      rn.wait2();
+    } catch (const std::exception& e) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+                std::string("AIE Halt run failed: ") + e.what());
       return false;
     }
 
@@ -192,7 +259,7 @@ namespace xdp {
     return true;
   }
 
-  void AIEHaltVE2Impl::loadHaltElf(xrt::hw_context hwContext)
+  bool AIEHaltVE2Impl::loadHaltElf()
   {
     std::string inputCtrlCode = profiling_runtime_config::resolveAieHaltControlCode();
     if (inputCtrlCode.empty()) {
@@ -207,47 +274,49 @@ namespace xdp {
     } catch (...) {
       std::string msg = "Failed to load " + inputCtrlCode + ". Cannot configure AIE to halt.";
       xrt_core::message::send(xrt_core::message::severity_level::warning, "XRT", msg);
-      return;
+      return false;
     }
 
     // Full-ELF flow registers the ELF via add_config() and opens the kernel by
     // name; the xclbin flow uses an explicit xrt::module.
     bool isFullELFFlow = false;
     try {
-      isFullELFFlow = xrt_core::hw_context_int::get_elf_flow(hwContext);
+      isFullELFFlow = xrt_core::hw_context_int::get_elf_flow(mHwContext);
     } catch (const std::exception& e) {
       xrt_core::message::send(xrt_core::message::severity_level::warning, "XRT",
                 std::string("Failed to query ELF flow for AIE halt, assuming xclbin flow: ") + e.what());
     }
 
-    xrt::kernel krnl;
+    xrt::kernel haltKernel;
     try {
       if (isFullELFFlow) {
-        hwContext.add_config(haltElf);
-        krnl = xrt::ext::kernel{hwContext, "XDP_KERNEL:IPUV1CNN"};
+        mHwContext.add_config(haltElf);
+        haltKernel = xrt::ext::kernel{mHwContext, "XDP_KERNEL:IPUV1CNN"};
       }
       else {
         xrt::module mod{haltElf};
-        krnl = xrt::ext::kernel{hwContext, mod, "XDP_KERNEL:{IPUV1CNN}"};
+        haltKernel = xrt::ext::kernel{mHwContext, mod, "XDP_KERNEL:{IPUV1CNN}"};
       }
     } catch (...) {
       xrt_core::message::send(xrt_core::message::severity_level::warning, "XRT",
                 "XDP_KERNEL not found in HW Context. Cannot configure AIE to halt.");
-      return;
+      return false;
     }
 
-    xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
-              "In AIEHaltVE2Impl New Kernel Object for XDP_KERNEL created for running control code Elf");
-
-    xrt::run rn{krnl};
-    rn.start();
-    xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
-              "In AIEHaltVE2Impl run start, going to wait");
-
-    rn.wait2();
+    try {
+      xrt::run rn{haltKernel};
+      rn.start();
+      rn.wait2();
+    } catch (const std::exception& e) {
+      xrt_core::message::send(xrt_core::message::severity_level::warning, "XRT",
+                std::string("AIE Halt run failed: ") + e.what());
+      return false;
+    }
+    return true;
   }
 
   void AIEHaltVE2Impl::finishflushDevice(void* /*hwCtxImpl*/)
   {
   }
 }
+

@@ -26,6 +26,7 @@ namespace xdp {
     static const std::set<std::string> metrics = {
       "ddr_bandwidth", "read_bandwidth", "write_bandwidth",
       "peak_read_bandwidth", "peak_write_bandwidth",
+      "plio_read_bandwidth",
       "detailed_ddr_read_bandwidth", "detailed_ddr_write_bandwidth", "off"};
     return metrics;
   }
@@ -403,8 +404,8 @@ namespace xdp {
         metricSelections.push_back(buildSelectionFromProfileRun(runs[i], i));
 
       std::stringstream msg;
-      msg << "AIE dtrace: profiling the first " << metricSelections.size()
-          << " inferences of each kernel:";
+      msg << "AIE dtrace: profile_runs configures " << metricSelections.size()
+          << " inferences per kernel, one per metric set:";
       for (size_t i = 0; i < metricSelections.size(); ++i)
         msg << "\n  inference " << i << ": "
             << metricSelections[i].describe();
@@ -519,26 +520,47 @@ namespace xdp {
     if (run.interface_tile.has_value() && !run.interface_tile->empty()) {
       std::vector<std::string> parts;
       boost::split(parts, *run.interface_tile, boost::is_any_of(":"));
-      const std::string& metricSet = parts.front();
 
-      if (!isBandwidthMetricSet(metricSet)) {
-        xrt_core::message::send(severity_level::warning, "XRT",
-            "AIE dtrace: " + scope + ".interface_tile='" + *run.interface_tile
-            + "' is not a known interface tile metric set; no bandwidth counters "
-              "will be programmed for that inference.");
-      }
-      else if (metricSet != "off") {
-        selection.includeBandwidth = true;
-        selection.bandwidthMetricSet = metricSet;
-
-        if (parts.size() > 1) {
-          try {
-            selection.bandwidthChannel = aie::convertStringToUint8(parts[1]);
+      // PLIO columns come from plip_info.json, not the partition shim tiles.
+      // Resolve them onto this inference so a later profile_runs entry is not
+      // dropped just because an earlier entry had no interface_tile.
+      const auto plio = resolvePlioColumns(parts);
+      if (plio.isPlio) {
+        if (plio.metric != "off") {
+          selection.includeBandwidth = true;
+          selection.bandwidthMetricSet = plio.metric;
+          // Keep an empty map rather than falling back to the shared one, which
+          // describes a different inference.
+          selection.plioChannels = plio.channelsByColumn;
+          if (!plio.channelsByColumn.empty()) {
+            xrt_core::message::send(severity_level::info, "XRT",
+                "AIE dtrace: " + scope + " '" + plio.metric + "' on "
+                + std::to_string(plio.channelsByColumn.size()) + " PLIO columns.");
           }
-          catch (const std::invalid_argument&) {
-            xrt_core::message::send(severity_level::warning, "XRT",
-                "AIE dtrace: channel '" + parts[1] + "' in " + scope
-                + ".interface_tile is not an integer; using channel 0.");
+        }
+      }
+      else {
+        const std::string& metricSet = parts.front();
+
+        if (!isBandwidthMetricSet(metricSet)) {
+          xrt_core::message::send(severity_level::warning, "XRT",
+              "AIE dtrace: " + scope + ".interface_tile='" + *run.interface_tile
+              + "' is not a known interface tile metric set; no bandwidth counters "
+                "will be programmed for that inference.");
+        }
+        else if (metricSet != "off") {
+          selection.includeBandwidth = true;
+          selection.bandwidthMetricSet = metricSet;
+
+          if (parts.size() > 1) {
+            try {
+              selection.bandwidthChannel = aie::convertStringToUint8(parts[1]);
+            }
+            catch (const std::invalid_argument&) {
+              xrt_core::message::send(severity_level::warning, "XRT",
+                  "AIE dtrace: channel '" + parts[1] + "' in " + scope
+                  + ".interface_tile is not an integer; using channel 0.");
+            }
           }
         }
       }
@@ -695,6 +717,143 @@ namespace xdp {
     return coreMetricSets().count(metricSet) > 0;
   }
 
+  AieDtraceMetadata::plio_column_selection_t
+  AieDtraceMetadata::resolvePlioColumns(const std::vector<std::string>& tokens) const
+  {
+    plio_column_selection_t result;
+
+    // Locate the plio_read_bandwidth token in "<colspec>:<metric>[:<ch0>[:<ch1>]]".
+    int metricIdx = -1;
+    for (size_t k = 0; k < tokens.size(); ++k) {
+      if (xdp::aie::dtrace::isPlioBandwidthMetric(tokens[k])) {
+        metricIdx = static_cast<int>(k);
+        break;
+      }
+    }
+    if (metricIdx < 0)
+      return result;
+
+    result.isPlio = true;
+    result.metric = tokens[metricIdx];
+    const std::string& metric = result.metric;
+
+    // Trailing tokens are user-specified south channels (max two: 6 shim counters / 3 per port).
+    static constexpr size_t MAX_PLIO_PORTS = 2;
+    std::vector<uint8_t> userChannels;
+    for (size_t k = metricIdx + 1; k < tokens.size() && userChannels.size() < MAX_PLIO_PORTS; ++k) {
+      try {
+        userChannels.push_back(aie::convertStringToUint8(tokens[k]));
+      }
+      catch (const std::invalid_argument&) {
+        xrt_core::message::send(severity_level::warning, "XRT",
+            "AIE dtrace: ignoring non-integer PLIO channel '" + tokens[k] + "'.");
+      }
+    }
+
+    // Leading tokens select the column(s): "all", "<col>", or "<minCol>:<maxCol>".
+    // A bare metric with no column prefix is treated as "all".
+    bool allCols = (metricIdx == 0) || (tokens[0] == "all");
+    bool rangeCols = false;
+    uint8_t singleCol = 0, minCol = 0, maxCol = 0;
+    if (!allCols) {
+      try {
+        if (metricIdx >= 2) {
+          rangeCols = true;
+          minCol = aie::convertStringToUint8(tokens[0]);
+          maxCol = aie::convertStringToUint8(tokens[1]);
+        }
+        else {
+          singleCol = aie::convertStringToUint8(tokens[0]);
+        }
+      }
+      catch (const std::invalid_argument&) {
+        xrt_core::message::send(severity_level::warning, "XRT",
+            "AIE dtrace: invalid column specification for PLIO metric, ignoring setting.");
+        return result;  // Consumed as a (malformed) PLIO setting.
+      }
+    }
+
+    auto plioPorts = xdp::aie::dtrace::parsePlioInfoJson();
+    if (plioPorts.empty()) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+          "AIE dtrace: no PLIO ports found in overlay metadata for metric set " + metric + ".");
+      return result;
+    }
+
+    // Aggregate the JSON-declared south channels per selected column (preserving order).
+    std::map<uint8_t, std::vector<uint8_t>> columnChannels;
+    for (const auto& port : plioPorts) {
+      if (!allCols) {
+        if (rangeCols && (port.column < minCol || port.column > maxCol))
+          continue;
+        if (!rangeCols && port.column != singleCol)
+          continue;
+      }
+      auto& chans = columnChannels[port.column];
+      if (std::find(chans.begin(), chans.end(), port.channel) == chans.end())
+        chans.push_back(port.channel);
+    }
+
+    for (auto& [col, jsonChannels] : columnChannels) {
+      // Only channels present in the parsed metadata are ever monitored (no invented
+      // fallback). Without a suffix we take the column's first two metadata channels;
+      // ":<chA>[:<chB>]" selects specific metadata channels (e.g. to cover the rest of
+      // a column that declares more than two channels across separate runs).
+      std::vector<uint8_t> channels;
+      if (userChannels.empty()) {
+        channels = jsonChannels;
+      }
+      else {
+        for (uint8_t ch : userChannels) {
+          if (std::find(jsonChannels.begin(), jsonChannels.end(), ch) != jsonChannels.end())
+            channels.push_back(ch);
+        }
+      }
+
+      if (channels.size() > MAX_PLIO_PORTS)
+        channels.resize(MAX_PLIO_PORTS);
+
+      if (channels.empty()) {
+        // Requested channels are not declared for this column in the metadata; skip it.
+        continue;
+      }
+
+      result.channelsByColumn[col] = std::move(channels);
+    }
+
+    return result;
+  }
+
+  bool AieDtraceMetadata::addPlioBandwidthTiles(int moduleIdx,
+      const std::vector<std::string>& tokens)
+  {
+    const auto resolved = resolvePlioColumns(tokens);
+    if (!resolved.isPlio)
+      return false;
+
+    for (const auto& [col, channels] : resolved.channelsByColumn) {
+      tile_type tile;
+      tile.col = col;
+      tile.row = 0;
+
+      auto tileItr = std::find_if(configMetrics[moduleIdx].begin(),
+          configMetrics[moduleIdx].end(), compareTileByLocMap(tile));
+      if (tileItr != configMetrics[moduleIdx].end()) {
+        xrt_core::message::send(severity_level::warning, "XRT",
+            "Tile " + std::to_string(tile.col) + ",0 is already configured with metric set "
+            + configMetrics[moduleIdx][tile] + ". Ignoring setting for set " + resolved.metric + ".");
+        continue;
+      }
+
+      configMetrics[moduleIdx][tile] = resolved.metric;
+      configChannel0[tile] = channels.front();
+      configChannel1[tile] = channels.back();
+      configPlioChannels[tile] = channels;
+    }
+
+    return true;
+  }
+
   bool AieDtraceMetadata::isMemTileMetricSet(const std::string& metricSet) const
   {
     return memTileMetricSets().count(metricSet) > 0;
@@ -842,10 +1001,20 @@ namespace xdp {
       return;
 
     std::vector<std::vector<std::string>> metrics(metricsSettings.size());
+    std::vector<bool> handled(metricsSettings.size(), false);
+
+    // Pass 0: PLIO bandwidth metrics are driven by plip_info.json (overlay metadata),
+    // not by the AIE control-config interface tiles, so handle them up front and skip
+    // them in the generic column/channel passes below.
+    for (size_t i = 0; i < metricsSettings.size(); ++i) {
+      boost::split(metrics[i], metricsSettings[i], boost::is_any_of(":"));
+      handled[i] = addPlioBandwidthTiles(moduleIdx, metrics[i]);
+    }
 
     // Pass 1: all:<metric>[:<channel0>[:<channel1>]]
     for (size_t i = 0; i < metricsSettings.size(); ++i) {
-      boost::split(metrics[i], metricsSettings[i], boost::is_any_of(":"));
+      if (handled[i])
+        continue;
 
       if (metrics[i][0].compare("all") != 0)
         continue;
@@ -895,6 +1064,8 @@ namespace xdp {
 
     // Pass 2: <mincolumn>:<maxcolumn>:<metric>[:<channel0>[:<channel1>]]
     for (size_t i = 0; i < metricsSettings.size(); ++i) {
+      if (handled[i])
+        continue;
       if ((metrics[i][0].compare("all") == 0) || (metrics[i].size() < 3))
         continue;
 
@@ -950,6 +1121,8 @@ namespace xdp {
 
     // Pass 3: <singleColumn>:<metric>[:<channel0>[:<channel1>]]
     for (size_t i = 0; i < metricsSettings.size(); ++i) {
+      if (handled[i])
+        continue;
       bool isRangeSpecification = false;
       if (metrics[i].size() >= 3) {
         try {
